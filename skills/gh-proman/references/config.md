@@ -8,7 +8,7 @@ gh-proman acts only where a config applies. Without one, the CLI stops with a hi
 2. `~/.config/gh-proman/config.json` (or `$GH_PROMAN_CONFIG`, or `$XDG_CONFIG_HOME/gh-proman/config.json`). It holds profiles, and the first profile whose `match` globs fit the repo's `owner/repo` wins.
 3. Nothing: gh-proman is off for that repo.
 
-When both exist, the repo file is merged over the matched profile, key by key. `GH_PROMAN_DISABLE=1` turns everything off, the hook included.
+When both exist, the repo file is merged over the matched profile, key by key. `GH_PROMAN_DISABLE=1` turns everything off, the hook included. A matched profile with `"enabled": false` turns gh-proman off for those repos for you, even where a repo file is committed.
 
 `config show --json` prints the merged result and the files it came from.
 

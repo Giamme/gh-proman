@@ -186,6 +186,15 @@ class ConfigTests(Case):
         self.assertEqual(data["config"]["language"], "en")
         self.assertIn("profile O/*", data["sources"][0])
 
+    def test_disabled_profile_beats_the_repo_file(self):
+        Path(self.env["GH_PROMAN_CONFIG"]).write_text(json.dumps(
+            {"profiles": [{"match": ["o/*"], "enabled": False}]}))
+        self.assertIn("not configured", self.cj("config", "show", expect=2)["error"])
+        ctx = self.hook({"tool_name": "Bash", "cwd": str(self.root),
+                         "tool_input": {"command": "gh issue create -t x -b y"},
+                         "tool_response": {"stdout": "https://github.com/o/r/issues/1\n"}})
+        self.assertIsNone(ctx)
+
     def test_unconfigured_repo_errors_and_hook_stays_silent(self):
         (self.root / ".github" / "gh-proman.json").unlink()
         out = self.cj("config", "show", expect=2)

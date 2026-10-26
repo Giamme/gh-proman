@@ -354,6 +354,8 @@ def resolve_config(slug, root):
         for profile in (read_json(upath) or {}).get("profiles", []):
             globs = profile.get("match") or []
             if any(fnmatch.fnmatch(slug.lower(), g.lower()) for g in globs):
+                if profile.get("enabled") is False:  # beats a committed repo file: this user opted out
+                    return None, [f"disabled by {upath} (profile {', '.join(globs)})"]
                 layers.append({k: v for k, v in profile.items() if k != "match"})
                 sources.append(f"{upath} (profile {', '.join(globs)})")
                 break
