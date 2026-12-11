@@ -1,0 +1,2 @@
+# The hook launcher runs under sh, also from a Windows checkout: a CRLF would break it.
+*.sh text eol=lf

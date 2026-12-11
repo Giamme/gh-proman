@@ -60,6 +60,11 @@ def tokenize(command):
         return re.findall(r"&&|\|\||[;&|()]|[^\s;&|()]+", command)
 
 
+def is_python(token) -> bool:
+    name = re.split(r"[\\/]", token)[-1].lower()
+    return name.startswith("python") or name in ("py", "py.exe")
+
+
 def gh_invocations(command, cwd: Path):
     """[(action, args, cwd)] for each `gh issue create|pr create|pr merge` in a shell command."""
     found = []
@@ -68,11 +73,14 @@ def gh_invocations(command, cwd: Path):
     i = 0
     starts = {0} | {n + 1 for n, t in enumerate(tokens) if t in OPERATORS}
     for n in sorted(starts):
-        # Our own CLI (or `python3 .../gh_proman.py`) writes to issues itself: never remind about it.
-        lead = tokens[n:n + 2]
-        if lead and (os.path.basename(lead[0]) in OWN_COMMANDS or
-                     (lead[0].startswith("python") and len(lead) > 1 and os.path.basename(lead[1]) in OWN_COMMANDS)
-                     or lead == ["gh", "proman"]):
+        # Our own CLI (`python3 .../gh_proman.py`, or `python` / `py -3` on Windows) writes to issues itself:
+        # never remind about it.
+        lead = tokens[n:n + 3]
+        script = lead[1:]
+        if lead and is_python(lead[0]):
+            script = [t for t in lead[1:] if not t.startswith("-")]
+        if lead and (os.path.basename(lead[0]) in OWN_COMMANDS or lead[:2] == ["gh", "proman"] or
+                     (is_python(lead[0]) and script and os.path.basename(script[0]) in OWN_COMMANDS)):
             return []
     while i < len(tokens):
         tok = tokens[i]
@@ -283,19 +291,20 @@ def context_for(info, cfg, script):
     branches = ", ".join(b for b in cfg["integration_branches"])
     lang = {"it": "Italian", "en": "English"}[cfg["language"]]
     board = f"{cfg['project']['owner']}/{cfg['project']['number']}"
+    py = gp.python_cmd()
     if info["event"] == "pr-merged":
         target = info.get("url") or info.get("selector")
         if not target:
             return ("gh-proman: you just merged a PR but its number is unknown. Find it with `gh pr list --state "
                     "merged --limit 1 --json url`, then run "
-                    f"`python3 \"{script}\" sync --source <url> --event pr-merged --apply --json`.")
+                    f"`{py} \"{script}\" sync --source <url> --event pr-merged --apply --json`.")
         repo_arg = f" --repo {info['repo']}" if info.get("repo") else ""
         if info.get("auto"):
             return (f"gh-proman: auto-merge was enabled for {target}. Nothing to sync yet; when it actually merges, "
-                    f"run `python3 \"{script}\" sync --source {target}{repo_arg} --json` (or a later audit catches it).")
+                    f"run `{py} \"{script}\" sync --source {target}{repo_arg} --json` (or a later audit catches it).")
         lines = [f"gh-proman: you just merged PR {target} (board {board}). Sync it now, following the Sync section "
                  "of the gh-proman skill:",
-                 f"  python3 \"{script}\" sync --source {target}{repo_arg} --event pr-merged --apply --json",
+                 f"  {py} \"{script}\" sync --source {target}{repo_arg} --event pr-merged --apply --json",
                  "Then write the `needs_text` comments and judge `needs_judgment` candidates. Close an issue only "
                  f"if the PR completes it and has landed in an integration branch ({branches}), following "
                  "references/rubric.md (`close` or `apply`); otherwise comment with what landed and what remains."]
@@ -303,7 +312,7 @@ def context_for(info, cfg, script):
         what = "PR" if info["event"] == "pr-opened" else "issue"
         lines = [f"gh-proman: you just opened {what} {ref.short if ref else info.get('url')} (board {board}). "
                  "Sync it now, following the Sync section of the gh-proman skill:",
-                 f"  python3 \"{script}\" sync --source {info['url']} --apply --json",
+                 f"  {py} \"{script}\" sync --source {info['url']} --apply --json",
                  "Then write the `needs_text` comments and judge `needs_judgment` candidates (related work, "
                  "duplicates); comment only where it adds context."]
         if info["event"] == "pr-opened":
@@ -317,6 +326,7 @@ def context_for(info, cfg, script):
 
 
 def main() -> int:
+    gp.utf8_stdio()  # the payload is UTF-8; on Windows stdin would be decoded as cp1252
     try:
         payload = json.load(sys.stdin)
     except (json.JSONDecodeError, ValueError):

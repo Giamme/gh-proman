@@ -8,6 +8,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -367,6 +368,11 @@ class HookTests(Case):
             self.bash("gh issue create --web", {"stdout": "https://github.com/o/r/issues/3"}),
             self.bash(f"python3 {CLI} create --type bug --title x",
                       {"stdout": "https://github.com/o/r/issues/3"}),
+            # Windows spellings of our own CLI (issue #1): `py -3 …` and a full python.exe path
+            self.bash(f"py -3 {CLI} create --type bug --title x && gh issue create -t y",
+                      {"stdout": "https://github.com/o/r/issues/3"}),
+            self.bash(f"C:/Python314/python.exe {CLI} comment --issue 3 && gh issue create -t y",
+                      {"stdout": "https://github.com/o/r/issues/3"}),
             self.bash("gh issue view 3", {"stdout": "https://github.com/o/r/issues/3"}),
             {"tool_name": "Edit", "tool_input": {"file_path": "x"}},
         ]
@@ -519,6 +525,20 @@ class SyncTests(Case):
         self.assertEqual(close["issue"], "o/r#10")
         self.assertEqual([i["text"][:7] for i in close["open_items"]], ["Proroga"])
 
+    def test_sync_merge_with_refs_proposes_close_needing_user_approval(self):
+        # Issue #2: work split over PRs cites the issue with Refs; after the last landed merge the agent may ask.
+        self.add_pr(24, "Login, parte 2", body="Refs o/r#11", state="MERGED", base="dev", merge_sha="e" * 40,
+                    merged_at="2026-10-20T10:00:00Z")
+        plan = self.cj("sync", "--source", "o/r#24", "--event", "pr-merged")
+        close = next(c for c in plan["proposed_closes"] if c["issue"] == "o/r#11")
+        self.assertTrue(close["needs_user_approval"])
+        self.assertEqual(close["evidence"], ["https://github.com/o/r/pull/24"])
+        self.assertIn("o/r#11", {n["issue"] for n in plan["needs_text"]})
+        self.assertEqual([a for a in plan["actions"] if a.get("issue") == "o/r#11"], [])  # no status change
+        # Opened, not merged: still a comment only.
+        self.add_pr(25, "Login, parte 3", body="Refs o/r#11")
+        self.assertEqual(self.cj("sync", "--source", "o/r#25")["proposed_closes"], [])
+
     def test_sync_refuses_merge_event_for_open_pr(self):
         self.add_pr(20, "x")
         self.cj("sync", "--source", "o/r#20", "--event", "pr-merged", expect=3)
@@ -650,6 +670,94 @@ class CloseTests(Case):
         out = self.close("--criteria-map", str(self.cmap), expect=3)
         self.assertIn("disabled", out["refused"])
 
+    def refs_commit(self, sha="d" * 40, message="feat: scadenze su dev\n\nRefs o/r#10"):
+        self.state = self.load()
+        self.state["repos"]["o/r"]["commits"][sha] = message
+        self.state["repos"]["o/r"]["compare"][f"dev...{sha}"] = "behind"
+        self.save()
+        return f"https://github.com/o/r/commit/{sha}"
+
+    def test_refs_only_commit_is_refused_with_a_fix_then_closes_when_the_user_asks(self):
+        # Issue #2: pushed straight to dev with Refs; the last item was a manual check, so no commit says Closes.
+        url = self.refs_commit()
+        args = ("close", "--issue", "o/r#10", "--evidence", url, "--comment", "Verificato su staging.",
+                "--criteria-map", str(self.cmap))
+        out = self.cj(*args, expect=3)
+        self.assertIn("has no Closes/Fixes o/r#10", out["refused"])
+        self.assertTrue(any("--user-approved" in f for f in out["fix"]), out["fix"])
+        self.assertEqual(self.mutations(), [])
+        res = self.cj(*args, "--user-approved", "  chiudila pure,\n è verificata  ")
+        self.assertEqual(res["action"], "closed")
+        self.assertEqual(res["user_approved"], "chiudila pure, è verificata")
+        issue = self.issue(10)
+        self.assertEqual(issue["state"], "CLOSED")
+        body = issue["comments"][0]["body"]
+        self.assertIn("Chiusura chiesta dall'utente: «chiudila pure, è verificata».", body)
+        self.assertIn("- [x] Proroga valida — o/r#20 resolver", body)
+        self.assertIn(f"Prove: {url} → dev", body)
+        self.assertEqual(self.item("o/r#10")["fields"]["Status"], "Done")
+        self.assertIn("Criteri coperti: 2/2", issue["body"])
+        self.assertEqual(self.mutations()[:2], ["POST repos/o/r/issues/10/comments", "GhpCloseIssue"])
+
+    def test_user_approval_covers_a_merged_pr_that_only_mentions_the_issue(self):
+        self.add_pr(21, "Parte 2", body="Refs o/r#10", state="MERGED", base="dev", merge_sha="c" * 40,
+                    merged_at="2026-10-20T10:00:00Z")
+        base = ("close", "--issue", "o/r#10", "--evidence", "o/r#21", "--comment", "x", "--criteria-map",
+                str(self.cmap))
+        self.assertIn("no closing link", self.cj(*base, expect=3)["refused"])
+        res = self.cj(*base, "--user-approved", "Closes them all")
+        self.assertEqual(res["action"], "closed")
+
+    def test_user_approval_keeps_every_other_guard(self):
+        url = self.refs_commit()
+        ok = ("--user-approved", "chiudi")
+        out = self.cj("close", "--issue", "o/r#10", "--evidence", url, "--comment", "x", *ok, expect=3)
+        self.assertIn("open checklist item without evidence", out["refused"])
+        self.assertNotIn("Closes/Fixes", out["refused"])
+        self.assertTrue(any("--criteria-map" in f for f in out["fix"]))
+        unlanded = self.refs_commit(sha="f" * 40)
+        self.state = self.load()
+        del self.state["repos"]["o/r"]["compare"]["dev..." + "f" * 40]
+        self.save()
+        out = self.cj("close", "--issue", "o/r#10", "--evidence", unlanded, "--comment", "x", "--criteria-map",
+                      str(self.cmap), *ok, expect=3)
+        self.assertIn("not on an integration branch", out["refused"])
+        self.add_pr(22, "Open", body="Refs o/r#10")
+        out = self.cj("close", "--issue", "o/r#10", "--evidence", "o/r#22", "--comment", "x", "--criteria-map",
+                      str(self.cmap), *ok, expect=3)
+        self.assertIn("not merged", out["refused"])
+        self.state = self.load()
+        self.state["repos"]["o/r"]["issues"]["10"]["comments"] = [
+            {"id": 7, "user": {"login": "colleague"}, "created_at": "2026-10-21T08:00:00Z", "body": "Aspetta"}]
+        self.save()
+        out = self.cj("close", "--issue", "o/r#10", "--evidence", url, "--comment", "x", "--criteria-map",
+                      str(self.cmap), *ok, expect=3)
+        self.assertIn("comment(s) from others", out["refused"])
+        self.cj("close", "--issue", "o/r#10", "--evidence", url, "--comment", "x", "--user-approved", " ",
+                expect=2)
+        self.assertEqual(self.mutations(), [])
+        self.assertEqual(self.issue(10)["state"], "OPEN")
+
+    def test_user_approval_through_apply(self):
+        url = self.refs_commit()
+        plan = [{"op": "close", "issue": "o/r#10", "evidence": [url], "comment": "Fatto.",
+                 "criteria_map": {"1": "o/r#20", "2": "test_iso"}, "user_approved": "sì, chiudi quelle in elenco"}]
+        out = self.cj("apply", "--plan", "-", stdin=json.dumps(plan))
+        self.assertTrue(out["ok"], out)
+        self.assertIn("«sì, chiudi quelle in elenco»", self.issue(10)["comments"][0]["body"])
+
+    def test_dry_run_checks_the_guards_before_the_comment_is_written(self):
+        res = self.cj("close", "--issue", "o/r#10", "--evidence", "https://github.com/o/r/pull/20",
+                      "--criteria-map", str(self.cmap), "--dry-run")
+        self.assertEqual(res["action"], "would-close")
+        self.assertIn("--comment", res["warnings"][0])
+        self.assertEqual(self.mutations(), [])
+        out = self.cj("close", "--issue", "o/r#10", "--evidence", "https://github.com/o/r/pull/20", "--dry-run",
+                      expect=3)
+        self.assertIn("open checklist item without evidence", out["refused"])
+        self.cj("close", "--issue", "o/r#10", "--evidence", "https://github.com/o/r/pull/20", "--criteria-map",
+                str(self.cmap), expect=2)
+
     def test_apply_enforces_close_limit(self):
         self.write_config(autoclose={"max_closes_per_run": 1})
         for n in (40, 41):
@@ -776,6 +884,25 @@ class CreateTests(Case):
         opts = self.load()["projects"]["o/1"]["fields"][1]["options"]
         self.assertEqual(opts[0]["id"], "keep")
         self.assertEqual(self.cj("project", "setup")["added_options"], [])
+
+    def test_project_setup_creates_priority_on_a_board_without_it(self):
+        # Issue #1: priority.source "auto" (default), a user-owned board with no Priority field yet.
+        self.state["projects"]["o/1"]["fields"] = [self.state["projects"]["o/1"]["fields"][0]]
+        self.state["scopes"] = "'project', 'read:org', 'repo'"
+        self.save()
+        out = self.cj("doctor", expect=1)
+        check = next(c for c in out["checks"] if c["name"] == "priority field")
+        self.assertIn("missing", check["detail"])
+        self.assertIn("project setup", check["fix"])
+        res = self.cj("project", "setup", "--dry-run")
+        self.assertEqual(self.mutations(), [])
+        self.assertEqual(res["created"], ["Priority", "Estimate"])
+        res = self.cj("project", "setup")
+        self.assertEqual(res["created"], ["Priority", "Estimate"])
+        fields = {f["name"]: f for f in self.load()["projects"]["o/1"]["fields"]}
+        self.assertEqual([o["name"] for o in fields["Priority"]["options"]], ["P0", "P1", "P2", "P3"])
+        self.assertEqual(fields["Estimate"]["dataType"], "NUMBER")
+        self.assertTrue(self.cj("doctor")["ok"])
 
     def test_doctor_reports_missing_priority_options(self):
         out = self.cj("doctor", expect=1)
@@ -937,6 +1064,17 @@ class AuditTests(Case):
         self.assertEqual(commit_ev["landed_in"], ["dev"])
         self.assertEqual(issues["o/r#11"]["suggested"], "none")
         self.assertEqual([p["ref"] for p in out["unsynced_merged_prs"]], ["o/r#50"])
+
+    def test_refs_only_work_that_landed_is_flagged_for_approval(self):
+        # Issue #2: commits pushed to dev with Refs only; the audit lists the issue as closable with approval.
+        self.add_issue(10, "Scadenze", "- [ ] fatto", created="2020-01-01T00:00:00Z")
+        self.add_issue(11, "Altro", "Codice: `src/other.ts`\n- [ ] fatto", created="2020-01-01T00:00:00Z")
+        self.commit("feat: scadenze\n\nRefs #10", "src/deadline.ts")
+        self.commit("feat: altro", "src/other.ts")
+        self.git("update-ref", "refs/remotes/origin/dev", "HEAD")
+        issues = {i["ref"]: i for i in self.cj("audit-scan", "--no-fetch")["issues"]}
+        self.assertEqual(issues["o/r#10"]["suggested"], "review-close-with-approval")
+        self.assertEqual(issues["o/r#11"]["suggested"], "comment")  # paths only: nothing to close
 
     def test_squash_merge_message_counts_for_the_pr(self):
         self.add_issue(10, "Scadenze", created="2020-01-01T00:00:00Z")
@@ -1118,8 +1256,50 @@ class MiscTests(Case):
     def test_hooks_json_points_at_hook(self):
         data = json.loads((ROOT / "hooks" / "hooks.json").read_text())
         commands = [h["command"] for m in data["hooks"]["PostToolUse"] for h in m["hooks"]]
-        self.assertTrue(all("skills/gh-proman/scripts/hook.py" in c for c in commands))
+        self.assertTrue(all(c == 'sh "${CLAUDE_PLUGIN_ROOT}/hooks/run-hook.sh"' for c in commands), commands)
         self.assertTrue(HOOK.is_file())
+        self.assertEqual((ROOT / "hooks" / "../skills/gh-proman/scripts/hook.py").resolve(), HOOK)
+        self.assertNotIn(b"\r", (ROOT / "hooks" / "run-hook.sh").read_bytes())
+
+    def test_output_survives_a_cp1252_console(self):
+        # Issue #1: Windows pipes default to cp1252, which can't encode the → and · in the human output.
+        self.cj("project", "setup")
+        self.state = self.load()
+        self.state["scopes"] = "'project', 'read:org', 'repo'"
+        self.save()
+        env = {**self.env, "PYTHONIOENCODING": "cp1252", "PYTHONUTF8": "0"}
+        proc = subprocess.run([sys.executable, str(CLI), "doctor"], cwd=self.root, env=env, capture_output=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
+        self.assertIn("→ project o/1", proc.stdout.decode("utf-8"))
+        # stdin is read as UTF-8 too (a plan piped by an agent)
+        self.add_issue(1, "x", "body")
+        plan = [{"op": "comment", "issue": "o/r#1", "event": "note", "source": "o/r#1", "body": "Già fatto → ok"}]
+        proc = subprocess.run([sys.executable, str(CLI), "apply", "--plan", "-", "--json"], cwd=self.root, env=env,
+                              input=json.dumps(plan, ensure_ascii=False).encode("utf-8"), capture_output=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
+        self.assertIn("Già fatto → ok", self.issue(1)["comments"][0]["body"])
+
+    def test_hook_launcher_runs_without_python3(self):
+        # Issue #1: python.org's Windows installer provides `python` and `py`, not `python3`.
+        bindir = self.dir / "bin"
+        bindir.mkdir()
+        (bindir / "python").symlink_to(sys.executable)
+        (bindir / "git").symlink_to(shutil.which("git"))
+        self.add_issue(3, "Login fails")
+        payload = {"tool_name": "Bash", "cwd": str(self.root), "tool_input": {"command": "gh issue create -t x"},
+                   "tool_response": {"stdout": "https://github.com/o/r/issues/3\n"}}
+        proc = subprocess.run([shutil.which("sh"), str(ROOT / "hooks" / "run-hook.sh")], cwd=self.root,
+                              env={**self.env, "PATH": str(bindir)}, input=json.dumps(payload), capture_output=True,
+                              text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        ctx = json.loads(proc.stdout)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("you just opened issue o/r#3", ctx)
+        # No Python at all: silent, exit 0, never a failing hook after every Bash call.
+        (bindir / "python").unlink()
+        proc = subprocess.run([shutil.which("sh"), str(ROOT / "hooks" / "run-hook.sh")], cwd=self.root,
+                              env={**self.env, "PATH": str(bindir)}, input=json.dumps(payload), capture_output=True,
+                              text=True)
+        self.assertEqual((proc.returncode, proc.stdout), (0, ""))
 
 
 if __name__ == "__main__":

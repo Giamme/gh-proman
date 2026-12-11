@@ -58,7 +58,7 @@ Install the skill in one place per agent: with the Claude Code plugin installed,
 
 ### Requirements
 
-- Python 3.9+
+- Python 3.9+, as `python3` or, on Windows, `python` / `py` (the hook picks the first that works; output is always UTF-8)
 - `gh` 2.48+, authenticated with the `repo`, `project` and `read:org` scopes (`gh auth refresh -s project,read:org`)
 
 Watch out for a stale exported `GITHUB_TOKEN`: it overrides the keyring login. `gh-proman doctor` tells you which token is in use.
@@ -109,7 +109,7 @@ The CLI is usable directly too: `gh-proman doctor`, `gh-proman candidates --pr <
 - **Comments**: one per event, each carrying a hidden marker such as `<!-- gh-proman:v1 event=pr-opened source=owner/repo#40 -->`. Re-runs update the same comment instead of adding new ones.
 - **Status block**: one block per issue body, between `<!-- gh-proman:status:start -->` and `<!-- gh-proman:status:end -->`. Everything outside it is preserved byte for byte, which is verified after each write.
 - **Board fields**: Status (forward only), Priority and Estimate.
-- **Closes**: only when the PR has a closing link to the issue (Development sidebar, `Closes`, or the task ID in the title/branch). The work must have landed in an integration branch, every open checkbox must be mapped to evidence, and every tracked PR must have landed. The closing comment comes first and says how to undo. The rubric is in `skills/gh-proman/references/rubric.md`.
+- **Closes**: only when the PR has a closing link to the issue (Development sidebar, `Closes`, or the task ID in the title/branch). The work must have landed in an integration branch, every open checkbox must be mapped to evidence, and every tracked PR must have landed. When the evidence only mentions the issue (`Refs`, e.g. work pushed straight to `dev` or split over several PRs), the issue closes only if the user asks for it, and the closing comment quotes their words (`close --user-approved`). The closing comment comes first and says how to undo. The rubric is in `skills/gh-proman/references/rubric.md`.
 
 It never edits other people's comments or text in issue bodies, never ticks their checkboxes, and never closes because a PR was merely opened.
 
