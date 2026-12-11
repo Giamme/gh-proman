@@ -97,7 +97,8 @@ def codex_hooks(uninstall: bool, dry_run: bool) -> str:
         data = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
     except (OSError, ValueError):
         return f"skip      {path} is not valid JSON; add the hook by hand (see README)"
-    command = f'python3 "{HOOK}"'
+    # Windows has no `python3` with the python.org installer: use the interpreter running this install.
+    command = f'"{sys.executable}" "{HOOK}"' if os.name == "nt" else f'python3 "{HOOK}"'
     post = data.setdefault("hooks", {}).setdefault("PostToolUse", [])
     kept = [m for m in post if not any(str(HOOK) in h.get("command", "") for h in m.get("hooks", []))]
     if uninstall:

@@ -66,6 +66,39 @@ def run(cmd, cwd=None, stdin=None, check=True):
     return proc.returncode, out, err
 
 
+def utf8_stdio():
+    """Use UTF-8 on stdin/stdout/stderr whatever the platform default is.
+
+    On Windows, pipes and redirected output (Git Bash, an agent capturing the output) use the ANSI code page,
+    usually cp1252: it can't encode the `→` and `·` in the human output, so print() raised UnicodeEncodeError,
+    and it misread the UTF-8 that agents send on stdin. Agents read and write UTF-8, so switch before any I/O."""
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        encoding = (getattr(stream, "encoding", None) or "").lower().replace("-", "").replace("_", "")
+        if encoding == "utf8" or not hasattr(stream, "reconfigure"):
+            continue
+        try:
+            if stream is sys.stdin:
+                stream.reconfigure(encoding="utf-8")
+            else:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+        except (ValueError, OSError):  # already read from, or not a text stream we can change
+            pass
+
+
+def python_cmd() -> str:
+    """How to start Python in the commands we print for the agent. `python3` doesn't exist with the python.org
+    installer on Windows (only `python` and `py`), and the `python3` found in WindowsApps is the Store stub."""
+    if os.name != "nt":
+        return "python3"
+    import shutil
+    found = shutil.which("python")
+    if found and "windowsapps" not in found.lower():
+        return "python"
+    if shutil.which("py"):
+        return "py -3"
+    return f'"{Path(sys.executable).as_posix()}"'
+
+
 def now() -> dt.datetime:
     fixed = os.environ.get("GH_PROMAN_NOW")
     if fixed:
@@ -394,6 +427,7 @@ I18N = {
         "criteria_head": "Criteri e prove:",
         "evidence": "Prove",
         "duplicate_of": "Duplicata di {ref}.",
+        "user_approved": "Chiusura chiesta dall'utente: «{quote}».",
         "estimate": "Stima", "lanes": "lane", "factor": "fattore", "actual": "Tempo effettivo",
         "actual_source": {"reported": "riportato", "git": "dai commit"},
         "priority_desc": {"P0": "Bloccante: subito", "P1": "Alta: prossima iterazione",
@@ -413,6 +447,7 @@ I18N = {
         "criteria_head": "Criteria and evidence:",
         "evidence": "Evidence",
         "duplicate_of": "Duplicate of {ref}.",
+        "user_approved": "Closure requested by the user: “{quote}”.",
         "estimate": "Estimate", "lanes": "lanes", "factor": "factor", "actual": "Actual time",
         "actual_source": {"reported": "reported", "git": "from commits"},
         "priority_desc": {"P0": "Blocking: now", "P1": "High: next iteration", "P2": "Normal",
@@ -805,8 +840,11 @@ STANDARD_PRIORITIES = [("urgent", "critical", "highest", "p0"), ("high", "p1"), 
                        ("low", "lowest", "p3")]
 
 
-def priority_target(ctx, owner):
-    """Where Priority lives: ('issue', org issue field) or ('project', project field)."""
+def priority_target(ctx, owner, allow_missing=False):
+    """Where Priority lives: ('issue', org issue field) or ('project', project field).
+
+    With allow_missing (used by `project setup`, which creates the field), a board without the field gives
+    ('project', None) instead of failing: on a fresh board there is nothing to read yet."""
     cfg = ctx.cfg()["priority"]
     name, source = cfg["field"], cfg.get("source", "auto")
     if source in ("auto", "issue"):
@@ -819,6 +857,8 @@ def priority_target(ctx, owner):
                        (" (the token needs the read:org scope)" if meta["error"] or not meta["fields"] else ""))
     field = ctx.project().field(name)
     if not field:
+        if allow_missing:
+            return "project", None
         raise Fail(f"project {ctx.project().label} has no field {name!r}; run `project setup`")
     return "project", field
 
@@ -1392,22 +1432,42 @@ def explicit_link(ctx, issue_ref, pr, issue_title=None):
     return None
 
 
+def approval_quote(text):
+    """The user's words, as one line for the closing comment; None when there are none."""
+    quote = re.sub(r"\s+", " ", str(text or "")).strip().strip("\"'«»“”")
+    if not quote:
+        return None
+    return quote if len(quote) <= 300 else quote[:299].rstrip() + "…"
+
+
 def close_issue(ctx, ref, reason, comment, evidence=(), criteria_map=None, duplicate_of=None, ack_activity=False,
-                source=None):
+                source=None, user_approved=None):
+    """Close after the guards pass. `user_approved` holds the user's own words asking for this close: it stands in
+    for the closing link (evidence that only mentions the issue still has to have landed), and is quoted in the
+    closing comment. Every other guard still applies."""
     cfg = ctx.cfg()
     if not cfg["autoclose"].get("enabled", True):
         raise Refused("auto-close is disabled in the gh-proman config; comment instead and let a person close it")
     if reason not in ("completed", "not_planned", "duplicate"):
         raise Fail("reason must be completed, not_planned or duplicate")
+    approved = approval_quote(user_approved)
+    if user_approved is not None and not approved:
+        raise Fail("--user-approved needs the user's words asking to close (quote them), not an empty string")
+    warnings = []
     if not comment or not comment.strip():
-        raise Fail("a closing comment is required: say what was done and where")
+        if not ctx.gh.dry_run:
+            raise Fail("a closing comment is required: say what was done and where")
+        # A dry run checks the guards first, so the comment and criteria map aren't written for a close that
+        # would be refused anyway.
+        warnings.append("no closing comment: the real run needs --comment or --comment-file")
+        comment = "(closing comment)"
     issue = load_issue(ctx, ref)
     if issue["state"] != "OPEN":
         return {"action": "noop", "issue": ref.short, "reason": "already closed"}
     project = ctx.project()
     item_id, current = find_item(ctx, issue["id"], (issue.get("projectItems") or {}).get("nodes", []))
     on_board = bool(item_id)
-    problems, landed_evidence = [], []
+    problems, landed_evidence, fixes = [], [], []
     comments, _ = last_markers(ctx, ref)
     me = ctx.gh.viewer()
 
@@ -1417,6 +1477,7 @@ def close_issue(ctx, ref, reason, comment, evidence=(), criteria_map=None, dupli
         if recent:
             problems.append(f"{len(recent)} comment(s) from others in the last 24 hours: read them, then pass "
                             "--ack-activity if they don't change the decision")
+            fixes.append("activity")
 
     dup = None
     if reason == "duplicate":
@@ -1448,8 +1509,11 @@ def close_issue(ctx, ref, reason, comment, evidence=(), criteria_map=None, dupli
                 message = ((info.get("commit") or {}).get("message")) or ""
                 if any(ref.same(r) for r in closing_refs_in(message, slug)):
                     landed_evidence.append({"evidence": ev, "landed": hit, "link": "closing-keyword"})
+                elif approved:
+                    landed_evidence.append({"evidence": ev, "landed": hit, "link": "user-approved"})
                 else:
                     problems.append(f"commit {sha[:7]} has no Closes/Fixes {ref.short} in its message")
+                    fixes.append("link")
             elif pr_ref:
                 pr = load_pull(ctx, pr_ref)
                 if pr_state(pr) != "merged":
@@ -1460,11 +1524,12 @@ def close_issue(ctx, ref, reason, comment, evidence=(), criteria_map=None, dupli
                     problems.append(f"{pr_ref.short} merged into {pr.get('baseRefName')}, which has not reached an "
                                     "integration branch yet (stacked PR): comment, don't close")
                     continue
-                link = explicit_link(ctx, ref, pr, issue["title"])
+                link = explicit_link(ctx, ref, pr, issue["title"]) or ("user-approved" if approved else None)
                 if not link:
                     problems.append(f"{pr_ref.short} has no closing link to {ref.short} (Development sidebar, "
                                     "Closes/Fixes keyword, or its task ID in the PR title/branch); a plain mention "
                                     "or a heuristic match only earns a comment")
+                    fixes.append("link")
                     continue
                 if pr_ref.slug.lower() != ref.slug.lower() and not on_board:
                     problems.append(f"{ref.short} is in another repo and not on {project.label}: comment only")
@@ -1490,15 +1555,31 @@ def close_issue(ctx, ref, reason, comment, evidence=(), criteria_map=None, dupli
         elif reason == "completed":
             # Only a completed issue must prove its checklist; not planned / duplicate are judgments, not delivery.
             problems.append(f"open checklist item without evidence: {item['text'][:120]!r}")
+            fixes.append("criteria")
     if problems:
+        hints = {
+            "link": (f"the evidence only mentions {ref.short} (e.g. `Refs`). If the user asked you to close it, "
+                     "re-run with --user-approved \"<their words>\" (all the other checks still apply); otherwise "
+                     "comment (--event pr-merged, or audit) with what landed and what remains. Never fall back to "
+                     "`gh issue close`"),
+            "criteria": "map every open item in --criteria-map: its text or 1-based index → evidence, or "
+                        "\"n/a: <why it no longer applies>\"",
+            "activity": "read the recent comments; pass --ack-activity if they don't change the decision",
+        }
+        fix = [hints[k] for k in dict.fromkeys(fixes)]
+        if len(fixes) < len(problems):  # one entry in `fixes` per problem that has a hint
+            fix.append("for the other problems, comment instead of closing (what landed, what remains, who decides); "
+                       "references/rubric.md says when a close is allowed")
         raise Refused(f"not closing {ref.short}: " + "; ".join(problems),
-                      {"issue": ref.short, "problems": problems, "open_items": open_items})
+                      {"issue": ref.short, "problems": problems, "open_items": open_items, "fix": fix})
 
     ctx.count("close")
     t = I18N[ctx.lang]
     lines = [t["closing_head"].format(reason=t["reason"][reason]), "", comment.strip()]
     if dup:
         lines += ["", t["duplicate_of"].format(ref=dup.short)]
+    if approved:
+        lines += ["", t["user_approved"].format(quote=approved)]
     if mapped:
         lines += ["", t["criteria_head"]] + [f"- [x] {item['text']} — {ev}" for item, ev in mapped]
     if landed_evidence:
@@ -1507,6 +1588,10 @@ def close_issue(ctx, ref, reason, comment, evidence=(), criteria_map=None, dupli
     lines += ["", t["reopen"]]
     src = source or (landed_evidence[0]["evidence"] if landed_evidence else ref.short)
     res = {"issue": ref.short, "reason": reason}
+    if approved:
+        res["user_approved"] = approved
+    if warnings:
+        res["warnings"] = warnings
     res["comment"] = comment_upsert(ctx, ref, "closed", src.replace(" ", ""), "\n".join(lines))
     ctx.gh.graphql(M_CLOSE, issue=issue["id"], reason=reason.upper(), duplicate=dup_id if dup else None)
     res["action"] = "would-close" if ctx.gh.dry_run else "closed"
@@ -1651,7 +1736,10 @@ def cmd_doctor(ctx, args):
 
             def priority_field():
                 owner = (ctx.repo.slug or f"{p.owner}/x").split("/")[0]
-                where, f = priority_target(ctx, owner)
+                where, f = priority_target(ctx, owner, allow_missing=True)
+                if f is None:
+                    return False, f"{cfg['priority']['field']}: missing on {p.label}", \
+                        "run `project setup` (ask the user first): it creates the field with P0–P3"
                 mapping, missing = {}, []
                 for lvl in cfg["priority"]["options"]:
                     try:
@@ -1740,8 +1828,8 @@ def cmd_project_setup(ctx, args):
     cfg, p = ctx.cfg(), ctx.project()
     t = I18N[ctx.lang]
     report = {"project": p.label, "created": [], "added_options": [], "missing_status": []}
-    where, ifield = priority_target(ctx, p.owner) if cfg["priority"].get("source", "auto") != "project" \
-        else ("project", None)
+    where, ifield = priority_target(ctx, p.owner, allow_missing=True) \
+        if cfg["priority"].get("source", "auto") != "project" else ("project", None)
     if where == "issue":
         mapping = {lvl: priority_option(ctx, ifield, lvl, "issue")["name"] for lvl in cfg["priority"]["options"]}
         report["priority"] = {"field": f"org issue field {ifield['name']}", "map": mapping,
@@ -1937,7 +2025,7 @@ def cmd_close(ctx, args):
     comment = read_text_arg(args, "comment", "comment_file")
     cmap = json.loads(Path(args.criteria_map).read_text(encoding="utf-8")) if args.criteria_map else {}
     emit(ctx, close_issue(ctx, ref, args.reason, comment, args.evidence or [], cmap, args.duplicate_of,
-                          args.ack_activity, args.source))
+                          args.ack_activity, args.source, args.user_approved))
     return 0
 
 
@@ -2313,9 +2401,22 @@ def build_sync(ctx, source, event=None, slug=None):
     cands = candidates(ctx, src, limit=12, mode=mode, min_score=0.25)
     for c in cands:
         if c["link"] == "refs" and kind == "pr" and c["state"] == "OPEN":
-            plan["needs_text"].append({"op": "comment", "issue": c["ref"], "event": event, "source": ref.short,
-                                       "hint": "the PR mentions this issue without closing it: say briefly what it "
-                                               "changes for it; no status change, never close"})
+            if event == "pr-merged" and landed:
+                # Work split over several PRs cites each issue with Refs; the last one to land may finish it.
+                plan["needs_text"].append({"op": "comment", "issue": c["ref"], "event": event, "source": ref.short,
+                                           "hint": "the PR mentions this issue without closing it: say briefly what "
+                                                   "it changes for it and what remains; no status change"})
+                plan["proposed_closes"].append({
+                    "op": "close", "issue": c["ref"], "reason": "completed", "evidence": [src["url"]],
+                    "source": ref.short, "open_items": c["checklist"]["open"], "needs_user_approval": True,
+                    "hint": "the PR only mentions this issue (Refs), so it can't close it by itself. If every open "
+                            "item is covered by work that has landed (this PR, earlier ones, a check the user did), "
+                            "ask the user whether to close it, and close only with user_approved set to their "
+                            "words; otherwise the comment is enough"})
+            else:
+                plan["needs_text"].append({"op": "comment", "issue": c["ref"], "event": event, "source": ref.short,
+                                           "hint": "the PR mentions this issue without closing it: say briefly what "
+                                                   "it changes for it; no status change, never close"})
         elif c["link"] == "closes" and kind == "pr" and c["state"] == "OPEN":
             if event == "pr-opened":
                 target = cfg["draft_pr_status"] if src["state"] == "draft" else cfg["pr_status"]
@@ -2389,7 +2490,8 @@ def apply_actions(ctx, actions):
             elif op == "close":
                 res = close_issue(ctx, parse_ref(action["issue"], ctx.slug, "issue"), action.get("reason", "completed"),
                                   action.get("comment"), action.get("evidence") or [], action.get("criteria_map"),
-                                  action.get("duplicate_of"), action.get("ack_activity", False), action.get("source"))
+                                  action.get("duplicate_of"), action.get("ack_activity", False), action.get("source"),
+                                  action.get("user_approved"))
             else:
                 raise Fail(f"unknown op {op!r}")
             results.append({"op": op, "ok": True, **res})
@@ -2583,6 +2685,9 @@ def cmd_audit_scan(ctx, args):
         suggested = "none"
         if any(e["closes"] and e["landed_in"] for e in evidence):
             suggested = "review-close"
+        elif any(e["explicit"] and e["landed_in"] for e in evidence):
+            # Only Refs landed (direct pushes, work split over PRs): it may be done, but only the user can say so.
+            suggested = "review-close-with-approval"
         elif evidence:
             suggested = "comment"
         out_issues.append({"url": it["url"], "ref": ref.short, "title": it["title"], "status": it.get("status"),
@@ -2980,6 +3085,12 @@ def build_parser():
     p.add_argument("--priority", required=True)
 
     p = add("close", cmd_close, "close an issue after the auto-close guards pass")
+    p.description = ("Close an issue once the guards pass: evidence landed in an integration branch, every open "
+                     "checklist item mapped in --criteria-map, no unread activity, and a closing link (sidebar, "
+                     "Closes/Fixes, task ID). When the evidence only mentions the issue (Refs: work pushed straight "
+                     "to an integration branch, split over several PRs, or finished by a manual check) and the user "
+                     "asks to close it, pass their words with --user-approved: they replace the closing link and "
+                     "are quoted in the closing comment. A refusal exits 3 with `problems` and `fix` in the JSON.")
     p.add_argument("--issue", required=True)
     p.add_argument("--reason", choices=["completed", "not_planned", "duplicate"], default="completed")
     p.add_argument("--duplicate-of")
@@ -2989,6 +3100,9 @@ def build_parser():
     p.add_argument("--criteria-map", help="JSON file {\"<open item text or 1-based index>\": \"<evidence>\"}")
     p.add_argument("--source")
     p.add_argument("--ack-activity", action="store_true", help="recent comments by others were read")
+    p.add_argument("--user-approved", metavar="WORDS",
+                   help="the user's own words asking to close this issue; replaces the closing link, never the "
+                        "other checks, and is quoted in the closing comment")
 
     p = add("sync", cmd_sync, "plan the sync for a new issue/PR or a merge")
     p.add_argument("--source", required=True, help="issue/PR URL, owner/repo#N, #N or a branch")
@@ -3020,6 +3134,7 @@ def build_parser():
 
 
 def main(argv=None) -> int:
+    utf8_stdio()
     args = build_parser().parse_args(argv)
     if getattr(args, "C", None):
         os.chdir(args.C)
